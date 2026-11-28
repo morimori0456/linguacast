@@ -405,7 +405,7 @@ class PlayerAcceptanceTest(unittest.TestCase):
             page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
             page.set_default_timeout(5000)
             page.add_init_script(f"""(() => {{
-              window.__tracks = []; window.__deferMic = false; window.__micRequests = []; window.__throwRecorder = false;
+              window.__tracks = []; window.__deferMic = false; window.__micRequests = []; window.__micConstraints = []; window.__throwRecorder = false;
               window.__failNextOriginalPlay = false; window.__deferOriginalPlay = false; window.__delayOriginalPlayMs = 0; window.__playRequests = [];
               const nativePlay = HTMLMediaElement.prototype.play;
               HTMLMediaElement.prototype.play = function() {{
@@ -423,9 +423,9 @@ class PlayerAcceptanceTest(unittest.TestCase):
               }};
               const stream = () => {{ const track = {{stopped: false, stop() {{ this.stopped = true; }}}};
                 window.__tracks.push(track); return {{getTracks: () => [track]}}; }};
-              navigator.mediaDevices.getUserMedia = () => window.__deferMic
+              navigator.mediaDevices.getUserMedia = constraints => {{ window.__micConstraints.push(constraints); return window.__deferMic
                 ? new Promise((resolve, reject) => {{ window.__micRequests.push({{resolve: () => resolve(stream()), reject}}); }})
-                : Promise.resolve(stream());
+                : Promise.resolve(stream()); }};
               window.MediaRecorder = class extends EventTarget {{
                 static isTypeSupported() {{ return false; }}
                 constructor(_stream, options={{}}) {{ super(); if (window.__throwRecorder) {{ window.__throwRecorder = false; throw new Error('Synthetic recorder construction failure'); }} this.state='inactive'; this.mimeType=options.mimeType || 'audio/wav'; }}
@@ -513,6 +513,13 @@ class PlayerAcceptanceTest(unittest.TestCase):
                 page.locator('[data-shadow-stop="0"]').wait_for(state="visible")
                 page.locator('[data-shadow-stop="0"]').click()
                 page.wait_for_function("!document.querySelector('[data-shadow-mode=\\\"take\\\"]').disabled")
+                self.assertTrue(page.evaluate("window.__tracks.every(track => track.stopped)"), "all microphone tracks must be released before a take is made available")
+                self.assertTrue(page.evaluate("window.__micConstraints.length > 0 && window.__micConstraints.every(c => c.audio.autoGainControl === true && c.audio.echoCancellation !== false && c.audio.noiseSuppression !== false)"), "capture should request AGC without disabling browser audio processing")
+                page.locator('[data-shadow-mode="take"]').click()
+                page.wait_for_function("!document.querySelector('#shadow-take-audio').paused")
+                self.assertTrue(page.evaluate("window.__tracks.every(track => track.stopped)"), "microphone tracks must remain released during take playback")
+                page.locator('#shadow-take-audio').evaluate("el => el.pause()")
+                page.locator('[data-shadow-mode="take"]').click()
                 self.assertEqual(page.locator('[data-shadow-mode="both"]').count(), 1)
                 self.assertTrue(page.locator('[data-shadow-offset="1"]').is_enabled())
                 page.locator('[data-shadow-offset="1"]').click()
