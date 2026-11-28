@@ -195,7 +195,10 @@ async function startShadowRecording(index) {
   updateAllShadowUI();
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    // Ask the browser to level the microphone input. Leave echo cancellation
+    // and noise suppression to browser defaults for device compatibility;
+    // browsers may ignore AGC.
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { autoGainControl: true } });
     if (pending.cancelled || state.shadowPending !== pending || requestId !== state.episodeRequestId || String(idOf(state.episode)) !== episodeId
         || shadowSegment(index)?.fingerprint !== segment.fingerprint) {
       stream.getTracks().forEach((track) => track.stop()); return;
