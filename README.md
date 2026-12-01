@@ -39,7 +39,7 @@ Install the worker and its bounded Docker launcher from this checkout (the optio
 scripts/install_thor_worker.sh jetson /home/jetson/ml/work
 ```
 
-The Thor SSH alias must be available non-interactively to the LinguaCast service account, and the host key must already be accepted. Thor needs Docker with NVIDIA runtime support and a container image that contains Python, PyAV, `faster-whisper`, and a CTranslate2 build compiled for Thor's CUDA stack. The CUDA Python packages and native libraries can be mounted from the host using the paths below. Current PyPI ARM64 CTranslate2 wheels are CPU-only and cannot run this mode.
+The Thor SSH alias must be available non-interactively to the LinguaCast service account, and the host key must already be accepted. Thor needs Docker with NVIDIA runtime support and a container image that contains Python, PyAV, `faster-whisper`, and a CTranslate2 build compiled for Thor's CUDA stack. The CUDA Python packages and native libraries can be mounted from the host using the paths below. Current PyPI ARM64 CTranslate2 wheels are CPU-only and cannot run this mode. See [Thor CUDA runtime build](docs/thor-cuda-setup.md) for the tested source-build steps.
 
 Configure the LinguaCast service with:
 
