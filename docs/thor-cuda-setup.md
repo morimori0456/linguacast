@@ -10,7 +10,7 @@ cd ~/ml/work/linguacast-build
 git clone https://github.com/OpenNMT/CTranslate2.git source
 git -C source checkout af9cb4e85b0a25f9e8fcf743fca1d3675be4cb3f
 git -C source submodule update --init --recursive
-docker run --rm --runtime nvidia --ipc=host \
+docker run --rm -it --runtime nvidia --ipc=host \
   -v "$HOME/ml/work:/workspace" -w /workspace/linguacast-build \
   -e http_proxy= -e https_proxy= -e all_proxy= \
   -e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= \
