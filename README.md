@@ -9,7 +9,7 @@ This 390 × 844 demo was captured in a mobile browser emulator. It uses a fictio
 ## Listen, read, repeat
 
 - Add a podcast with its **RSS feed URL** and browse its episodes.
-- Create an English transcript locally with `faster-whisper` on your CPU. No transcription API key or paid transcription service is required.
+- Create an English transcript locally with `faster-whisper` on your CPU, or send it to an optional Jetson Thor GPU worker over SSH. No transcription API key or paid transcription service is required.
 - Follow the audio with sentence-by-sentence text and word-level timestamps. Tap a word to seek to it, or replay a sentence.
 - Adjust playback from 0.5× to 2.0×. LinguaCast follows the current line as you listen and remembers playback position and speed in your browser.
 - Use the responsive web interface on a phone, including an iPhone browser.
@@ -27,7 +27,39 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 
 Open <http://127.0.0.1:8000> in a browser on the same computer.
 
-The default speech model is `small.en`. On its first use, faster-whisper downloads that model; this requires an internet connection. LinguaCast also needs internet access to fetch the RSS feed and episode audio. Once the model and audio are downloaded, speech recognition runs locally on the CPU.
+The default speech model is `small.en`. On its first use, faster-whisper downloads that model; this requires an internet connection. LinguaCast also needs internet access to fetch the RSS feed and episode audio. By default, speech recognition runs on the local CPU.
+
+## Optional Jetson Thor GPU transcription
+
+The app, browser interface, episode database, and cached podcast audio stay on the machine running LinguaCast. When the Thor backend is enabled, the app copies the cached audio to a temporary file on Thor over SSH, invokes the worker, receives the same word-timestamp transcript format, and removes the temporary audio. No public service port is opened on Thor.
+
+Install the worker and its bounded Docker launcher from this checkout (the optional second argument is Thor's host directory mounted as `/workspace`):
+
+```sh
+scripts/install_thor_worker.sh jetson /home/jetson/ml/work
+```
+
+The Thor SSH alias must be available non-interactively to the LinguaCast service account, and the host key must already be accepted. Thor needs Docker with NVIDIA runtime support and a container image that contains Python, PyAV, `faster-whisper`, and a CTranslate2 build compiled for Thor's CUDA stack. The CUDA Python packages and native libraries can be mounted from the host using the paths below. Current PyPI ARM64 CTranslate2 wheels are CPU-only and cannot run this mode. See [Thor CUDA runtime build](docs/thor-cuda-setup.md) for the tested source-build steps.
+
+Configure the LinguaCast service with:
+
+```ini
+TRANSCRIPTION_BACKEND=thor
+THOR_SSH_TARGET=jetson
+# Host work directory mounted into the worker container at /workspace.
+THOR_REMOTE_WORK_DIR=/home/jetson/ml/work
+THOR_DOCKER_IMAGE=ml-pytorch:25.08
+# These must point at paths inside that mounted work directory.
+THOR_CONTAINER_PYTHONPATH=/workspace/linguacast-env/site-packages
+THOR_CONTAINER_LD_LIBRARY_PATH=/workspace/linguacast-env/lib
+THOR_CONTAINER_WORKER_PATH=/workspace/linguacast/thor_transcribe.py
+THOR_CONTAINER_MODEL_DIR=/workspace/linguacast-env/models
+THOR_CONTAINER_HF_HOME=/workspace/.cache/huggingface
+# Optional: default is 7200 seconds; remote execution is bounded and cancellable.
+THOR_TRANSCRIPTION_TIMEOUT_SECONDS=7200
+```
+
+`WHISPER_MODEL` applies to the Thor worker too and defaults to `small.en`. If a matching CTranslate2 model directory exists under `THOR_CONTAINER_MODEL_DIR`, it is loaded directly from that persistent mounted directory; otherwise faster-whisper resolves the model name using the persistent `HF_HOME` cache. Proxy variables baked into the container image are cleared for the worker. The worker uses English, VAD, `beam_size=5`, and word timestamps as the CPU path does; only device and precision change to CUDA FP16. Leave `TRANSCRIPTION_BACKEND` unset (or set it to `cpu`) to keep using the existing CPU INT8 backend. Each job transfers audio into a mode-700 directory under the mounted work tree, uses a remote lock to prevent overlapping retries, and removes its named container and temporary audio on completion, timeout, or cancellation. No public service port is opened on Thor. If Thor disconnects or a job exceeds its timeout, LinguaCast marks that transcription as failed so it can be retried; it does not silently switch models or send the episode elsewhere.
 
 ## Your first episode
 
