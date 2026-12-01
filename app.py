@@ -483,14 +483,22 @@ def transcribe_worker(eid: int, jid: str) -> None:
                 audio.unlink(missing_ok=True); raise
         set_state(eid,"processing",local_audio=str(audio))
         with job_lock: jobs[jid].update(status="transcribing",progress=10)
-        from faster_whisper import WhisperModel
-        model = WhisperModel(os.environ.get("WHISPER_MODEL","small.en"),device="cpu",compute_type="int8",cpu_threads=max(1,int(os.environ.get("WHISPER_CPU_THREADS",os.cpu_count() or 2))))
-        iterator, info = model.transcribe(str(audio),language="en",word_timestamps=True,vad_filter=True,beam_size=5)
-        raw_segments = []
-        for seg in iterator:
-            words = [{"start":round(w.start,3),"end":round(w.end,3),"word":w.word.strip()} for w in (seg.words or [])]
-            raw_segments.append({"start":round(seg.start,3),"end":round(seg.end,3),"text":seg.text,"words":words})
-        transcript = {"segments":raw_segments,"language":getattr(info,"language","en"),"duration":getattr(info,"duration",None)}
+        model_name = os.environ.get("WHISPER_MODEL", "small.en")
+        transcription_backend = os.environ.get("TRANSCRIPTION_BACKEND", "cpu").strip().lower()
+        if transcription_backend not in {"cpu", "thor"}:
+            raise ValueError("TRANSCRIPTION_BACKEND must be 'cpu' or 'thor'")
+        if transcription_backend == "thor":
+            from thor_transcription import transcribe_audio
+            transcript = transcribe_audio(audio, model_name=model_name)
+        else:
+            from faster_whisper import WhisperModel
+            model = WhisperModel(model_name,device="cpu",compute_type="int8",cpu_threads=max(1,int(os.environ.get("WHISPER_CPU_THREADS",os.cpu_count() or 2))))
+            iterator, info = model.transcribe(str(audio),language="en",word_timestamps=True,vad_filter=True,beam_size=5)
+            raw_segments = []
+            for seg in iterator:
+                words = [{"start":round(w.start,3),"end":round(w.end,3),"word":w.word.strip()} for w in (seg.words or [])]
+                raw_segments.append({"start":round(seg.start,3),"end":round(seg.end,3),"text":seg.text,"words":words})
+            transcript = {"segments":raw_segments,"language":getattr(info,"language","en"),"duration":getattr(info,"duration",None)}
         set_state(eid,"ready",transcript=transcript)
         with job_lock: jobs[jid].update(status="ready",progress=100)
     except Exception as e:
