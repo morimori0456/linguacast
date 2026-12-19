@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio, hashlib, json, logging, os, re, sqlite3, threading, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -43,6 +43,8 @@ _translation_prefetch_future: Any = None
 _translation_prefetch_stop: threading.Event | None = None
 _translation_prefetch_wakeup: threading.Event | None = None
 TRANSLATION_PREFETCH_INTERVAL_SECONDS = max(1, int(os.environ.get("TRANSLATION_PREFETCH_INTERVAL_SECONDS", "5")))
+TRANSLATION_PREFETCH_MAX_ATTEMPTS = 5
+TRANSLATION_PREFETCH_COOLDOWNS_SECONDS = (300, 900, 3600, 21600)
 
 def db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -56,10 +58,29 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS feeds(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',image_url TEXT NOT NULL DEFAULT '',added_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS episodes(id INTEGER PRIMARY KEY,feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,guid TEXT NOT NULL,title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',audio_url TEXT NOT NULL,published_at TEXT NOT NULL DEFAULT '',duration TEXT NOT NULL DEFAULT '',transcript_json TEXT,transcript_status TEXT NOT NULL DEFAULT 'none',transcript_error TEXT NOT NULL DEFAULT '',local_audio TEXT,UNIQUE(feed_id,guid));
         CREATE TABLE IF NOT EXISTS sentence_translations(episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,content_key TEXT NOT NULL,target_language TEXT NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,translation TEXT NOT NULL,created_at TEXT NOT NULL,expressions_json TEXT,PRIMARY KEY(episode_id,content_key,target_language,provider,model));
-        CREATE TABLE IF NOT EXISTS translation_prefetch_jobs(episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,content_key TEXT NOT NULL,model TEXT NOT NULL,segment_index INTEGER NOT NULL,source_fingerprint TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','running','ready','error','stale')),error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL,PRIMARY KEY(episode_id,content_key,model));
-        CREATE TABLE IF NOT EXISTS translation_prefetch_control(id INTEGER PRIMARY KEY CHECK(id=1),paused INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
-        INSERT OR IGNORE INTO translation_prefetch_control(id,paused,error,updated_at) VALUES(1,0,'','');
+        CREATE TABLE IF NOT EXISTS translation_prefetch_jobs(episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,content_key TEXT NOT NULL,model TEXT NOT NULL,segment_index INTEGER NOT NULL,source_fingerprint TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','running','ready','error','stale')),error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL,attempt_count INTEGER NOT NULL DEFAULT 0,next_retry_at TEXT NOT NULL DEFAULT '',PRIMARY KEY(episode_id,content_key,model));
+        CREATE TABLE IF NOT EXISTS translation_prefetch_control(id INTEGER PRIMARY KEY CHECK(id=1),paused INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL,consecutive_failures INTEGER NOT NULL DEFAULT 0,retry_after TEXT NOT NULL DEFAULT '');
         """)
+        job_columns = {r[1] for r in c.execute("PRAGMA table_info(translation_prefetch_jobs)")}
+        control_columns = {r[1] for r in c.execute("PRAGMA table_info(translation_prefetch_control)")}
+        if "attempt_count" not in job_columns:
+            c.execute("ALTER TABLE translation_prefetch_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+        if "next_retry_at" not in job_columns:
+            c.execute("ALTER TABLE translation_prefetch_jobs ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''")
+        legacy_control = "retry_after" not in control_columns
+        if "consecutive_failures" not in control_columns:
+            c.execute("ALTER TABLE translation_prefetch_control ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
+        if legacy_control:
+            c.execute("ALTER TABLE translation_prefetch_control ADD COLUMN retry_after TEXT NOT NULL DEFAULT ''")
+            # One-time, bounded recovery for existing failed jobs. Keep their errors visible and
+            # leave the current transcript/model fingerprint checks in force.
+            now = datetime.now(timezone.utc)
+            retry_at = (now + timedelta(minutes=5)).isoformat()
+            c.execute("UPDATE translation_prefetch_jobs SET attempt_count=1,next_retry_at=? WHERE status='error' AND attempt_count=0", (retry_at,))
+            prior_failures = c.execute("SELECT COUNT(*) FROM translation_prefetch_jobs WHERE status='error' AND attempt_count=1").fetchone()[0]
+            if prior_failures:
+                c.execute("UPDATE translation_prefetch_control SET paused=0,consecutive_failures=1,retry_after=?,updated_at=? WHERE id=1", (retry_at, now.isoformat()))
+        c.execute("INSERT OR IGNORE INTO translation_prefetch_control(id,paused,error,updated_at,consecutive_failures,retry_after) VALUES(1,0,'','',0,'')")
         translation_columns = {r[1] for r in c.execute("PRAGMA table_info(sentence_translations)")}
         if "expressions_json" not in translation_columns:
             # NULL means a legacy translation has not been enriched yet; "[]" is a completed analysis with no notable phrases.
@@ -529,7 +550,7 @@ def get_transcript(episode_id: int) -> dict[str, Any]:
                 if isinstance(segment, dict):
                     segment["source_fingerprint"] = _segment_source_fingerprint(episode_id, segment)
         if row["transcript_status"] == "ready":
-            enqueue_episode_translation_prefetch(episode_id, resume_paused=True)
+            enqueue_episode_translation_prefetch(episode_id)
     return {"status":row["transcript_status"],"error":row["transcript_error"],"transcript":transcript}
 
 
@@ -580,7 +601,7 @@ def _mark_translation_prefetch_ready(episode_id: int, content_key: str, model: s
                   (datetime.now(timezone.utc).isoformat(), episode_id, content_key, model))
 
 
-def enqueue_episode_translation_prefetch(episode_id: int, *, resume_paused: bool = False) -> int:
+def enqueue_episode_translation_prefetch(episode_id: int) -> int:
     """Persist missing translations for a ready transcript; safe to call repeatedly."""
     try:
         row = get_episode(episode_id)
@@ -624,6 +645,8 @@ def enqueue_episode_translation_prefetch(episode_id: int, *, resume_paused: bool
                 c.execute("UPDATE translation_prefetch_jobs SET status='stale',error='Transcript sentence changed.',updated_at=? WHERE episode_id=? AND content_key=? AND model=? AND status IN ('pending','running')",
                           (now, episode_id, old_job["content_key"], model))
         for index, content_key, fingerprint, status, selected_model in prepared:
+            prior = c.execute("SELECT status FROM translation_prefetch_jobs WHERE episode_id=? AND content_key=? AND model=?",
+                              (episode_id, content_key, selected_model)).fetchone()
             c.execute(
                 "INSERT INTO translation_prefetch_jobs(episode_id,content_key,model,segment_index,source_fingerprint,status,error,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(episode_id,content_key,model) DO UPDATE SET "
@@ -632,10 +655,9 @@ def enqueue_episode_translation_prefetch(episode_id: int, *, resume_paused: bool
                 "error=CASE WHEN excluded.status='ready' OR translation_prefetch_jobs.status IN ('stale','ready') THEN '' ELSE translation_prefetch_jobs.error END,updated_at=excluded.updated_at",
                 (episode_id, content_key, selected_model, index, fingerprint, status, "", now),
             )
-            added += 1
-        if resume_paused:
-            c.execute("UPDATE translation_prefetch_control SET paused=0,error='',updated_at=? WHERE id=1", (now,))
-    if added or resume_paused:
+            if prior is None or prior["status"] in {"stale", "ready"} or (status == "ready" and prior["status"] != "ready"):
+                added += 1
+    if added:
         wake_translation_prefetch_worker()
     return added
 
@@ -692,7 +714,7 @@ def stop_translation_prefetch_worker() -> None:
 
 
 def recover_translation_prefetch_jobs() -> int:
-    """Return interrupted work to pending without retrying completed failures."""
+    """Return interrupted work to pending without consuming a provider retry."""
     with db() as c:
         c.execute("UPDATE translation_prefetch_jobs SET status='pending',error='',updated_at=? WHERE status='running'",
                   (datetime.now(timezone.utc).isoformat(),))
@@ -701,15 +723,24 @@ def recover_translation_prefetch_jobs() -> int:
 
 def _next_prefetch_batch() -> list[sqlite3.Row]:
     with db() as c:
+        control = c.execute("SELECT paused,retry_after FROM translation_prefetch_control WHERE id=1").fetchone()
+        now = datetime.now(timezone.utc).isoformat()
+        if control and (control["paused"] or (control["retry_after"] and control["retry_after"] > now)):
+            return []
         first = c.execute(
-            "SELECT episode_id,model FROM translation_prefetch_jobs WHERE status='pending' ORDER BY episode_id,segment_index LIMIT 1"
+            "SELECT episode_id,model,attempt_count FROM translation_prefetch_jobs "
+            "WHERE status IN ('pending','error') AND attempt_count<? AND (next_retry_at='' OR next_retry_at<=?) "
+            "ORDER BY attempt_count,segment_index,episode_id DESC LIMIT 1",
+            (TRANSLATION_PREFETCH_MAX_ATTEMPTS, now),
         ).fetchone()
         if first is None:
             return []
         episode = c.execute("SELECT transcript_status,transcript_json FROM episodes WHERE id=?", (first["episode_id"],)).fetchone()
         rows = c.execute(
-            "SELECT * FROM translation_prefetch_jobs WHERE episode_id=? AND model=? AND status='pending' ORDER BY segment_index LIMIT ?",
-            (first["episode_id"], first["model"], MAX_BATCH_SENTENCES),
+            "SELECT * FROM translation_prefetch_jobs WHERE episode_id=? AND model=? "
+            "AND status IN ('pending','error') AND attempt_count=? AND (next_retry_at='' OR next_retry_at<=?) "
+            "ORDER BY segment_index LIMIT ?",
+            (first["episode_id"], first["model"], first["attempt_count"], now, MAX_BATCH_SENTENCES),
         ).fetchall()
         try:
             transcript = normalize_transcript(json.loads(episode["transcript_json"] or "{}")) if episode else {}
@@ -735,17 +766,18 @@ def _next_prefetch_batch() -> list[sqlite3.Row]:
         claimed: list[sqlite3.Row] = []
         for item in batch:
             cur = c.execute(
-                "UPDATE translation_prefetch_jobs SET status='running',updated_at=? WHERE episode_id=? AND content_key=? AND model=? AND status='pending'",
-                (now, item["episode_id"], item["content_key"], item["model"]),
+                "UPDATE translation_prefetch_jobs SET status='running',error='',updated_at=? WHERE episode_id=? AND content_key=? AND model=? "
+                "AND status IN ('pending','error') AND attempt_count<? AND (next_retry_at='' OR next_retry_at<=?)",
+                (now, item["episode_id"], item["content_key"], item["model"], TRANSLATION_PREFETCH_MAX_ATTEMPTS, now),
             )
             if cur.rowcount:
                 claimed.append(item)
         return claimed
 
 
-def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = None) -> None:
+def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = None) -> bool:
     if not items:
-        return
+        return False
     episode_id = items[0]["episode_id"]
     row = get_episode(episode_id)
     try:
@@ -755,7 +787,7 @@ def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = Non
     segments = transcript.get("segments") if isinstance(transcript, dict) else None
     if row["transcript_status"] != "ready" or not isinstance(segments, list):
         _finish_prefetch_items(items, "stale", "Transcript is no longer available.")
-        return
+        return False
 
     candidates: list[tuple[sqlite3.Row, str]] = []
     for item in items:
@@ -771,7 +803,7 @@ def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = Non
             continue
         candidates.append((item, sentence.strip()))
     if not candidates:
-        return
+        return False
 
     locks: list[tuple[tuple[int, str], threading.Lock]] = []
     try:
@@ -792,12 +824,12 @@ def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = Non
             else:
                 missing.append((item, sentence))
         if not missing:
-            return
+            return False
         try:
             with _agy_request_lock:
                 if stop is not None and stop.is_set():
                     _finish_prefetch_items([item for item, _ in missing], "pending", "")
-                    return
+                    return False
                 current_missing = [(item, sentence) for item, sentence in missing
                                    if _current_segment_fingerprint(episode_id, item["segment_index"]) == item["source_fingerprint"]]
                 stale_missing = [item for item, _ in missing
@@ -805,7 +837,7 @@ def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = Non
                 if stale_missing:
                     _finish_prefetch_items(stale_missing, "stale", "Transcript sentence changed.")
                 if not current_missing:
-                    return
+                    return False
                 results = translate_sentences_with_expressions([sentence for _, sentence in current_missing], model=items[0]["model"])
         except TranslationRunnerError as exc:
             # A batch fails closed and is not automatically retried. A later tap
@@ -814,10 +846,10 @@ def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = Non
                                                 "Translation is unavailable.",
                                                 "Translation could not be completed."} else "Translation could not be completed."
             _finish_prefetch_items([item for item, _ in current_missing], "error", message)
-            return
+            return False
         if len(results) != len(current_missing):
             _finish_prefetch_items([item for item, _ in current_missing], "error", "Translation could not be completed.")
-            return
+            return False
         now = datetime.now(timezone.utc).isoformat()
         with db() as c:
             for (item, _), result in zip(current_missing, results):
@@ -834,6 +866,7 @@ def _prefetch_batch(items: list[sqlite3.Row], stop: threading.Event | None = Non
                           (expressions_json, episode_id, item["content_key"], item["model"]))
                 c.execute("UPDATE translation_prefetch_jobs SET status='ready',error='',updated_at=? WHERE episode_id=? AND content_key=? AND model=?",
                           (now, episode_id, item["content_key"], item["model"]))
+        return True
     finally:
         for key, lock in reversed(locks):
             _release_sentence_translation_lock(key, lock)
@@ -853,44 +886,90 @@ def pause_translation_prefetch(error: str) -> None:
                   (error, datetime.now(timezone.utc).isoformat()))
 
 
+def _record_prefetch_failure(items: list[sqlite3.Row], error: str) -> None:
+    """Schedule a bounded per-job retry and open the durable global circuit cooldown."""
+    now = datetime.now(timezone.utc)
+    with db() as c:
+        for item in items:
+            row = c.execute("SELECT attempt_count FROM translation_prefetch_jobs WHERE episode_id=? AND content_key=? AND model=? AND status='error'",
+                            (item["episode_id"], item["content_key"], item["model"])).fetchone()
+            if row is None:
+                continue
+            attempts = row["attempt_count"] + 1
+            retry_at = (now + timedelta(seconds=TRANSLATION_PREFETCH_COOLDOWNS_SECONDS[min(attempts - 1, len(TRANSLATION_PREFETCH_COOLDOWNS_SECONDS) - 1)])).isoformat() if attempts < TRANSLATION_PREFETCH_MAX_ATTEMPTS else ""
+            c.execute("UPDATE translation_prefetch_jobs SET attempt_count=?,next_retry_at=?,error=?,updated_at=? WHERE episode_id=? AND content_key=? AND model=? AND status='error'",
+                      (attempts, retry_at, error, now.isoformat(), item["episode_id"], item["content_key"], item["model"]))
+        control = c.execute("SELECT consecutive_failures FROM translation_prefetch_control WHERE id=1").fetchone()
+        failures = (control["consecutive_failures"] if control else 0) + 1
+        cooldown = TRANSLATION_PREFETCH_COOLDOWNS_SECONDS[min(failures - 1, len(TRANSLATION_PREFETCH_COOLDOWNS_SECONDS) - 1)]
+        retry_after = (now + timedelta(seconds=cooldown)).isoformat()
+        c.execute("UPDATE translation_prefetch_control SET consecutive_failures=?,retry_after=?,error=?,updated_at=? WHERE id=1",
+                  (failures, retry_after, error, now.isoformat()))
+
+
+def _clear_prefetch_circuit() -> None:
+    with db() as c:
+        c.execute("UPDATE translation_prefetch_control SET consecutive_failures=0,retry_after='',error='',updated_at=? WHERE id=1 AND paused=0",
+                  (datetime.now(timezone.utc).isoformat(),))
+
+
+def _prefetch_retry_wait_seconds() -> float | None:
+    with db() as c:
+        control = c.execute("SELECT paused,retry_after FROM translation_prefetch_control WHERE id=1").fetchone()
+    if not control or control["paused"]:
+        return None
+    if not control["retry_after"]:
+        return 0.0
+    try:
+        retry_at = datetime.fromisoformat(control["retry_after"])
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _translation_prefetch_loop(stop: threading.Event, wakeup: threading.Event) -> None:
     # Keep a stale worker from a just-closed test/server lifespan from overlapping
     # the replacement worker while its bounded CLI request is still finishing.
     with _translation_prefetch_runtime_lock:
         recover_translation_prefetch_jobs()
-        with db() as c:
-            paused = c.execute("SELECT paused FROM translation_prefetch_control WHERE id=1").fetchone()[0]
-        if paused:
-            return
         while not stop.is_set():
+            wait_seconds = _prefetch_retry_wait_seconds()
+            if wait_seconds is None:
+                return
+            if wait_seconds > 0:
+                wakeup.wait(timeout=wait_seconds)
+                wakeup.clear()
+                continue
             items = _next_prefetch_batch()
             if not items:
                 wakeup.wait(timeout=30)
                 wakeup.clear()
                 continue
             try:
-                _prefetch_batch(items, stop)
+                provider_succeeded = _prefetch_batch(items, stop)
             except Exception:
                 logger.warning("Translation prefetch batch failed (episode_id=%s)", items[0]["episode_id"])
                 _finish_prefetch_items(items, "error", "Translation could not be completed.")
-                pause_translation_prefetch("Translation could not be completed.")
-                return
+                _record_prefetch_failure(items, "Translation could not be completed.")
+                continue
             with db() as c:
                 failed = any(c.execute("SELECT 1 FROM translation_prefetch_jobs WHERE episode_id=? AND content_key=? AND model=? AND status='error' LIMIT 1",
                                        (item["episode_id"], item["content_key"], item["model"])).fetchone() for item in items)
             if failed:
-                pause_translation_prefetch("Translation is unavailable.")
-                return
+                _record_prefetch_failure(items, "Translation is unavailable.")
+                continue
+            if provider_succeeded:
+                _clear_prefetch_circuit()
             if not stop.is_set():
                 stop.wait(TRANSLATION_PREFETCH_INTERVAL_SECONDS)
 
 
 def translation_prefetch_progress(episode_id: int) -> dict[str, Any]:
     with db() as c:
-        jobs = c.execute("SELECT content_key,status FROM translation_prefetch_jobs WHERE episode_id=? AND model=?",
+        jobs = c.execute("SELECT content_key,status,attempt_count,next_retry_at FROM translation_prefetch_jobs WHERE episode_id=? AND model=?",
                          (episode_id, AGY_TRANSLATION_MODEL)).fetchall()
         episode = c.execute("SELECT transcript_status,transcript_json FROM episodes WHERE id=?", (episode_id,)).fetchone()
-        control = c.execute("SELECT paused,error FROM translation_prefetch_control WHERE id=1").fetchone()
+        control = c.execute("SELECT paused,error,retry_after FROM translation_prefetch_control WHERE id=1").fetchone()
     active_keys: set[str] = set()
     if episode and episode["transcript_status"] == "ready" and episode["transcript_json"]:
         try:
@@ -912,18 +991,41 @@ def translation_prefetch_progress(episode_id: int) -> dict[str, Any]:
     pending, running = counts.get("pending", 0), counts.get("running", 0)
     errors, stale = counts.get("error", 0), counts.get("stale", 0)
     ready = counts.get("ready", 0)
+    now_dt = datetime.now(timezone.utc)
+    retry_delays: list[int] = []
+    if control and control["retry_after"]:
+        try:
+            delay = int((datetime.fromisoformat(control["retry_after"]) - now_dt).total_seconds())
+            if delay > 0:
+                retry_delays.append(delay)
+        except (TypeError, ValueError):
+            pass
+    scheduled_retry = False
+    for job in jobs:
+        if (job["content_key"] not in active_keys or job["status"] != "error"
+                or job["attempt_count"] >= TRANSLATION_PREFETCH_MAX_ATTEMPTS or not job["next_retry_at"]):
+            continue
+        scheduled_retry = True
+        try:
+            delay = int((datetime.fromisoformat(job["next_retry_at"]) - now_dt).total_seconds())
+            retry_delays.append(max(0, delay))
+        except (TypeError, ValueError):
+            pass
     if total == 0:
         status = "not_started"
     elif control and control["paused"]:
         status = "paused"
+    elif retry_delays or scheduled_retry:
+        status = "retrying"
     elif pending or running:
         status = "preparing"
     elif errors or stale:
         status = "partial"
     else:
         status = "ready"
+    retry_in_seconds = min(retry_delays, default=0)
     return {"status": status, "total": total, "ready": ready, "pending": pending,
-            "running": running, "errors": errors, "stale": stale}
+            "running": running, "errors": errors, "stale": stale, "retry_in_seconds": retry_in_seconds}
 
 def _acquire_sentence_translation_lock(key: tuple[int, str]) -> threading.Lock:
     with _translation_lock_guard:

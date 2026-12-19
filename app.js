@@ -492,6 +492,10 @@ function renderTranslationPrefetchStatus(progress) {
   if (!progress || progress.status === 'not_started') { badge.hidden = true; return; }
   badge.hidden = false;
   if (progress.status === 'preparing') badge.textContent = `Preparing Japanese translations · ${progress.ready} of ${progress.total}`;
+  else if (progress.status === 'retrying') {
+    const minutes = Math.max(1, Math.ceil((progress.retry_in_seconds || 0) / 60));
+    badge.textContent = `Translation retry in about ${minutes} min · ${progress.ready} of ${progress.total} ready`;
+  }
   else if (progress.status === 'paused') badge.textContent = `Translations paused · ${progress.ready} of ${progress.total} ready; tap a sentence to translate`;
   else if (progress.status === 'partial') badge.textContent = `Some translations need retry · ${progress.ready} of ${progress.total} ready`;
   else badge.textContent = 'Japanese translations ready';
