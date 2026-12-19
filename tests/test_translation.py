@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -282,7 +283,7 @@ class TranslationEndpointTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(backend.translation_prefetch_progress(self.episode_id), {
             "status": "preparing", "total": 2, "ready": 0, "pending": 2,
-            "running": 0, "errors": 0, "stale": 0,
+            "running": 0, "errors": 0, "stale": 0, "retry_in_seconds": 0,
         })
         provider.assert_not_called()
         with backend.db() as conn:
@@ -333,27 +334,158 @@ class TranslationEndpointTest(unittest.TestCase):
         self.assertEqual(sorted(row["translation"] for row in rows), ["既存の訳0。", "既存の訳1。"])
         self.assertEqual([json.loads(row["expressions_json"]) for row in rows], [[], []])
 
-    def test_failed_batch_is_terminal_until_explicit_episode_open_resumes_queue(self) -> None:
+    def test_failed_batch_gets_durable_backoff_and_transcript_get_cannot_bypass_it(self) -> None:
         self.client.get(f"/api/episodes/{self.episode_id}/transcript")
         with backend.db() as conn:
             batch = conn.execute("SELECT * FROM translation_prefetch_jobs WHERE status='pending' ORDER BY segment_index").fetchall()
             conn.execute("UPDATE translation_prefetch_jobs SET status='running'")
-        stop = threading.Event()
-        wake = threading.Event()
-        with patch.object(backend, "translate_sentences_with_expressions", side_effect=backend.TranslationRunnerError("Translation is unavailable.")):
-            original = backend._prefetch_batch
-            def fail_then_stop(items, stop=None):
-                with backend.db() as conn:
-                    conn.execute("UPDATE translation_prefetch_jobs SET status='running'")
-                original(items)
-                stop.set()
-            with patch.object(backend, "_next_prefetch_batch", return_value=batch), patch.object(backend, "_prefetch_batch", side_effect=fail_then_stop):
-                backend._translation_prefetch_loop(stop, wake)
-        self.assertEqual(backend.translation_prefetch_progress(self.episode_id)["status"], "paused")
+        backend._finish_prefetch_items(batch, "error", "Translation is unavailable.")
+        backend._record_prefetch_failure(batch, "Translation is unavailable.")
+        progress = backend.translation_prefetch_progress(self.episode_id)
+        self.assertEqual(progress["status"], "retrying")
+        self.assertEqual(progress["errors"], 2)
+        self.assertGreater(progress["retry_in_seconds"], 0)
+        with backend.db() as conn:
+            retry_after = conn.execute("SELECT retry_after FROM translation_prefetch_control WHERE id=1").fetchone()[0]
+        self.assertEqual(self.client.get(f"/api/episodes/{self.episode_id}/transcript").status_code, 200)
+        with backend.db() as conn:
+            self.assertEqual(conn.execute("SELECT retry_after FROM translation_prefetch_control WHERE id=1").fetchone()[0], retry_after)
+            rows = conn.execute("SELECT status,attempt_count,next_retry_at FROM translation_prefetch_jobs").fetchall()
+        self.assertEqual({row["status"] for row in rows}, {"error"})
+        self.assertEqual({row["attempt_count"] for row in rows}, {1})
+        self.assertTrue(all(row["next_retry_at"] for row in rows))
+        self.assertEqual(backend._next_prefetch_batch(), [])
+
+    def test_expired_retry_deadline_stays_retrying_until_worker_claims_job(self) -> None:
         self.client.get(f"/api/episodes/{self.episode_id}/transcript")
         with backend.db() as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM translation_prefetch_jobs WHERE status='error'").fetchone()[0], 2)
-            self.assertEqual(conn.execute("SELECT paused FROM translation_prefetch_control WHERE id=1").fetchone()[0], 0)
+            batch = conn.execute("SELECT * FROM translation_prefetch_jobs WHERE status='pending' ORDER BY segment_index").fetchall()
+            conn.execute("UPDATE translation_prefetch_jobs SET status='running'")
+        backend._finish_prefetch_items(batch, "error", "Translation is unavailable.")
+        backend._record_prefetch_failure(batch, "Translation is unavailable.")
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        with backend.db() as conn:
+            conn.execute("UPDATE translation_prefetch_jobs SET next_retry_at=? WHERE status='error'", (expired,))
+            conn.execute("UPDATE translation_prefetch_control SET retry_after='' WHERE id=1")
+        progress = backend.translation_prefetch_progress(self.episode_id)
+        self.assertEqual(progress["status"], "retrying")
+        self.assertEqual(progress["retry_in_seconds"], 0)
+        self.assertTrue(backend._next_prefetch_batch())
+
+    def test_cached_noop_batch_does_not_clear_provider_circuit(self) -> None:
+        self.client.get(f"/api/episodes/{self.episode_id}/transcript")
+        with backend.db() as conn:
+            jobs = conn.execute("SELECT * FROM translation_prefetch_jobs ORDER BY segment_index").fetchall()
+            for job in jobs:
+                conn.execute(
+                    "INSERT INTO sentence_translations(episode_id,content_key,target_language,provider,model,translation,created_at,expressions_json) "
+                    "VALUES(?,?,'ja','agy',?,?,?,'[]')",
+                    (self.episode_id, job["content_key"], job["model"], "Cached synthetic translation.", "2026-01-01T00:00:00+00:00"),
+                )
+            conn.execute("UPDATE translation_prefetch_control SET consecutive_failures=2,retry_after='' WHERE id=1")
+        stop = threading.Event()
+        wake = threading.Event()
+        original_prefetch = backend._prefetch_batch
+
+        def cached_then_stop(items, worker_stop=None):
+            result = original_prefetch(items, worker_stop)
+            stop.set()
+            return result
+
+        with patch.object(backend, "_prefetch_batch", side_effect=cached_then_stop), \
+                patch.object(backend, "translate_sentences_with_expressions") as provider:
+            backend._translation_prefetch_loop(stop, wake)
+        provider.assert_not_called()
+        with backend.db() as conn:
+            control = conn.execute("SELECT consecutive_failures,retry_after FROM translation_prefetch_control WHERE id=1").fetchone()
+        self.assertEqual(control["consecutive_failures"], 2)
+        self.assertEqual(control["retry_after"], "")
+
+    def test_new_episode_gets_a_batch_before_older_untried_backlog(self) -> None:
+        self.client.get(f"/api/episodes/{self.episode_id}/transcript")
+        with backend.db() as conn:
+            transcript = json.dumps({"segments": [
+                {"start": float(i), "end": float(i) + 0.5, "text": f"New episode sentence {i}.", "words": []}
+                for i in range(3)
+            ]})
+            episode = conn.execute(
+                "INSERT INTO episodes(feed_id,guid,title,audio_url,transcript_json,transcript_status) "
+                "VALUES(1,'new-release','New release','https://example.test/new.mp3',?,'ready')", (transcript,)
+            )
+            new_episode_id = episode.lastrowid
+        backend.enqueue_episode_translation_prefetch(new_episode_id)
+        batch = backend._next_prefetch_batch()
+        self.assertEqual({item["episode_id"] for item in batch}, {new_episode_id})
+
+    def test_restart_recovers_running_rows_without_clearing_durable_cooldown(self) -> None:
+        self.client.get(f"/api/episodes/{self.episode_id}/transcript")
+        retry_after = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        with backend.db() as conn:
+            conn.execute("UPDATE translation_prefetch_jobs SET status='running'")
+            conn.execute("UPDATE translation_prefetch_control SET retry_after=? WHERE id=1", (retry_after,))
+        backend.recover_translation_prefetch_jobs()
+        with backend.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM translation_prefetch_jobs WHERE status='pending'").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT retry_after FROM translation_prefetch_control WHERE id=1").fetchone()[0], retry_after)
+        self.assertEqual(backend._next_prefetch_batch(), [])
+
+    def test_automatic_job_retry_budget_is_bounded(self) -> None:
+        self.client.get(f"/api/episodes/{self.episode_id}/transcript")
+        with backend.db() as conn:
+            batch = conn.execute("SELECT * FROM translation_prefetch_jobs WHERE status='pending' ORDER BY segment_index").fetchall()
+            conn.execute("UPDATE translation_prefetch_jobs SET status='running'")
+        for attempt in range(backend.TRANSLATION_PREFETCH_MAX_ATTEMPTS):
+            backend._finish_prefetch_items(batch, "error", "Translation could not be completed.")
+            backend._record_prefetch_failure(batch, "Translation could not be completed.")
+            with backend.db() as conn:
+                conn.execute("UPDATE translation_prefetch_jobs SET next_retry_at='' WHERE status='error'")
+                conn.execute("UPDATE translation_prefetch_control SET retry_after='' WHERE id=1")
+                if attempt + 1 < backend.TRANSLATION_PREFETCH_MAX_ATTEMPTS:
+                    conn.execute("UPDATE translation_prefetch_jobs SET status='running' WHERE status='error'")
+        with backend.db() as conn:
+            rows = conn.execute("SELECT status,attempt_count,next_retry_at FROM translation_prefetch_jobs").fetchall()
+        self.assertEqual({row["status"] for row in rows}, {"error"})
+        self.assertEqual({row["attempt_count"] for row in rows}, {backend.TRANSLATION_PREFETCH_MAX_ATTEMPTS})
+        self.assertEqual({row["next_retry_at"] for row in rows}, {""})
+        self.assertEqual(backend._next_prefetch_batch(), [])
+
+    def test_legacy_failed_jobs_are_migrated_to_one_delayed_retry_once(self) -> None:
+        legacy_db = Path(self.temp.name) / "legacy-prefetch.sqlite3"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.executescript("""
+                CREATE TABLE feeds(id INTEGER PRIMARY KEY,url TEXT NOT NULL UNIQUE,title TEXT NOT NULL,added_at TEXT NOT NULL);
+                INSERT INTO feeds VALUES(1,'https://example.test/legacy.xml','Legacy','2026-01-01');
+                CREATE TABLE episodes(id INTEGER PRIMARY KEY,feed_id INTEGER NOT NULL,guid TEXT NOT NULL,title TEXT NOT NULL,
+                    audio_url TEXT NOT NULL,transcript_json TEXT,transcript_status TEXT NOT NULL DEFAULT 'none',
+                    transcript_error TEXT NOT NULL DEFAULT '',local_audio TEXT);
+                INSERT INTO episodes VALUES(1,1,'legacy','Legacy','https://example.test/legacy.mp3','{}','ready','',NULL);
+                CREATE TABLE translation_prefetch_jobs(episode_id INTEGER NOT NULL,content_key TEXT NOT NULL,model TEXT NOT NULL,
+                    segment_index INTEGER NOT NULL,source_fingerprint TEXT NOT NULL,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,PRIMARY KEY(episode_id,content_key,model));
+                INSERT INTO translation_prefetch_jobs VALUES(1,'fingerprint-key','gemini-4-hydrogen-medium',0,'fingerprint','error','Translation unavailable','2026-01-01');
+                CREATE TABLE translation_prefetch_control(id INTEGER PRIMARY KEY,paused INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
+                INSERT INTO translation_prefetch_control VALUES(1,1,'Translation unavailable','2026-01-01');
+            """)
+        old_path = backend.DB_PATH
+        try:
+            backend.DB_PATH = legacy_db
+            backend.init_db()
+            with backend.db() as conn:
+                first_job = dict(conn.execute("SELECT attempt_count,next_retry_at,status FROM translation_prefetch_jobs WHERE episode_id=1").fetchone())
+                first_control = dict(conn.execute("SELECT paused,consecutive_failures,retry_after FROM translation_prefetch_control WHERE id=1").fetchone())
+            self.assertEqual(first_job["status"], "error")
+            self.assertEqual(first_job["attempt_count"], 1)
+            self.assertGreater(datetime.fromisoformat(first_job["next_retry_at"]), datetime.now(timezone.utc))
+            self.assertEqual(first_control["paused"], 0)
+            self.assertEqual(first_control["consecutive_failures"], 1)
+            backend.init_db()
+            with backend.db() as conn:
+                second_job = dict(conn.execute("SELECT attempt_count,next_retry_at FROM translation_prefetch_jobs WHERE episode_id=1").fetchone())
+                second_control = dict(conn.execute("SELECT retry_after FROM translation_prefetch_control WHERE id=1").fetchone())
+            self.assertEqual(second_job, {"attempt_count": 1, "next_retry_at": first_job["next_retry_at"]})
+            self.assertEqual(second_control["retry_after"], first_control["retry_after"])
+        finally:
+            backend.DB_PATH = old_path
 
     def test_changed_transcript_marks_old_pending_prefetch_rows_stale(self) -> None:
         self.client.get(f"/api/episodes/{self.episode_id}/transcript")
