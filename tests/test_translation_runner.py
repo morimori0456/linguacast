@@ -299,22 +299,30 @@ class TranslationRunnerTest(unittest.TestCase):
         self.assertIn(sentence, details["stdin"])
         self.assertNotIn(sentence, json.dumps(details["argv"], ensure_ascii=False))
 
-    def test_expression_batch_rejects_unmatched_duplicate_and_oversized_notes(self) -> None:
+    def test_expression_batch_skips_unmatched_duplicate_and_oversized_notes(self) -> None:
         sentence = "We need to get the ball rolling."
         invalid_expressions = [
-            [{"phrase": "kick off the project", "explanation": "始めることです。"}],
-            [{"phrase": "get the ball rolling", "explanation": "最初です。"},
-             {"phrase": "get the ball rolling", "explanation": "重複です。"}],
-            [{"phrase": "get the ball rolling", "explanation": "解説" * 100}],
-            [{"phrase": "get the ball rolling", "explanation": "よい表現です。", "extra": "no"}],
+            ([{"phrase": "kick off the project", "explanation": "始めることです。"}], []),
+            ([{"phrase": "get the ball rolling", "explanation": "最初です。"},
+              {"phrase": "get the ball rolling", "explanation": "重複です。"}],
+             [{"phrase": "get the ball rolling", "explanation": "最初です。"}]),
+            ([{"phrase": "get the ball rolling", "explanation": "解説" * 100}], []),
+            ([{"phrase": "get the ball rolling", "explanation": "よい表現です。", "extra": "no"}], []),
+            ("not-a-list", []),
+            ([{"phrase": "get the ball rolling", "explanation": "1つ目"},
+              {"phrase": "We need to", "explanation": "2つ目"},
+              {"phrase": "the ball", "explanation": "3つ目は除外"}],
+             [{"phrase": "get the ball rolling", "explanation": "1つ目"},
+              {"phrase": "We need to", "explanation": "2つ目"}]),
         ]
-        for expressions in invalid_expressions:
+        for expressions, expected in invalid_expressions:
             payload = {"translations": [{"index": 0, "translation": "始めましょう。", "expressions": expressions}]}
             event = json.dumps({"event": "result", "result": {
                 "status": "SUCCESS", "response": json.dumps(payload, ensure_ascii=False),
             }}, ensure_ascii=False).encode() + b"\n"
-            with self.subTest(expressions=expressions), self.assertRaises(runner.TranslationRunnerError):
-                runner._extract_batch_results(event, [sentence])
+            with self.subTest(expressions=expressions):
+                results = runner._extract_batch_results(event, [sentence])
+                self.assertEqual(results, [{"translation": "始めましょう。", "expressions": expected}])
 
     def test_batch_bounds_input_count_and_total_characters(self) -> None:
         with self.assertRaises(runner.TranslationRunnerError):

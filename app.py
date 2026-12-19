@@ -887,8 +887,9 @@ def pause_translation_prefetch(error: str) -> None:
 
 
 def _record_prefetch_failure(items: list[sqlite3.Row], error: str) -> None:
-    """Schedule a bounded per-job retry and open the durable global circuit cooldown."""
+    """Schedule a bounded per-job retry and open the durable global circuit cooldown for provider failures."""
     now = datetime.now(timezone.utc)
+    open_circuit = error in {"Translation is unavailable.", "Translation timed out. Please try again."}
     with db() as c:
         for item in items:
             row = c.execute("SELECT attempt_count FROM translation_prefetch_jobs WHERE episode_id=? AND content_key=? AND model=? AND status='error'",
@@ -899,12 +900,13 @@ def _record_prefetch_failure(items: list[sqlite3.Row], error: str) -> None:
             retry_at = (now + timedelta(seconds=TRANSLATION_PREFETCH_COOLDOWNS_SECONDS[min(attempts - 1, len(TRANSLATION_PREFETCH_COOLDOWNS_SECONDS) - 1)])).isoformat() if attempts < TRANSLATION_PREFETCH_MAX_ATTEMPTS else ""
             c.execute("UPDATE translation_prefetch_jobs SET attempt_count=?,next_retry_at=?,error=?,updated_at=? WHERE episode_id=? AND content_key=? AND model=? AND status='error'",
                       (attempts, retry_at, error, now.isoformat(), item["episode_id"], item["content_key"], item["model"]))
-        control = c.execute("SELECT consecutive_failures FROM translation_prefetch_control WHERE id=1").fetchone()
-        failures = (control["consecutive_failures"] if control else 0) + 1
-        cooldown = TRANSLATION_PREFETCH_COOLDOWNS_SECONDS[min(failures - 1, len(TRANSLATION_PREFETCH_COOLDOWNS_SECONDS) - 1)]
-        retry_after = (now + timedelta(seconds=cooldown)).isoformat()
-        c.execute("UPDATE translation_prefetch_control SET consecutive_failures=?,retry_after=?,error=?,updated_at=? WHERE id=1",
-                  (failures, retry_after, error, now.isoformat()))
+        if open_circuit:
+            control = c.execute("SELECT consecutive_failures FROM translation_prefetch_control WHERE id=1").fetchone()
+            failures = (control["consecutive_failures"] if control else 0) + 1
+            cooldown = TRANSLATION_PREFETCH_COOLDOWNS_SECONDS[min(failures - 1, len(TRANSLATION_PREFETCH_COOLDOWNS_SECONDS) - 1)]
+            retry_after = (now + timedelta(seconds=cooldown)).isoformat()
+            c.execute("UPDATE translation_prefetch_control SET consecutive_failures=?,retry_after=?,error=?,updated_at=? WHERE id=1",
+                      (failures, retry_after, error, now.isoformat()))
 
 
 def _clear_prefetch_circuit() -> None:
@@ -952,11 +954,24 @@ def _translation_prefetch_loop(stop: threading.Event, wakeup: threading.Event) -
                 _finish_prefetch_items(items, "error", "Translation could not be completed.")
                 _record_prefetch_failure(items, "Translation could not be completed.")
                 continue
+            failed_errors: list[str] = []
             with db() as c:
-                failed = any(c.execute("SELECT 1 FROM translation_prefetch_jobs WHERE episode_id=? AND content_key=? AND model=? AND status='error' LIMIT 1",
-                                       (item["episode_id"], item["content_key"], item["model"])).fetchone() for item in items)
-            if failed:
-                _record_prefetch_failure(items, "Translation is unavailable.")
+                for item in items:
+                    row = c.execute(
+                        "SELECT error FROM translation_prefetch_jobs WHERE episode_id=? AND content_key=? AND model=? AND status='error' LIMIT 1",
+                        (item["episode_id"], item["content_key"], item["model"]),
+                    ).fetchone()
+                    if row is not None:
+                        failed_errors.append(row["error"] or "Translation could not be completed.")
+            if failed_errors:
+                error_message = (
+                    "Translation is unavailable."
+                    if "Translation is unavailable." in failed_errors
+                    else "Translation timed out. Please try again."
+                    if "Translation timed out. Please try again." in failed_errors
+                    else failed_errors[0]
+                )
+                _record_prefetch_failure(items, error_message)
                 continue
             if provider_succeeded:
                 _clear_prefetch_circuit()
