@@ -582,6 +582,34 @@ class TranslationEndpointTest(unittest.TestCase):
             release.set()
             backend.stop_translation_prefetch_worker()
 
+    def test_prefetch_preserves_completion_error_without_opening_circuit(self) -> None:
+        backend.enqueue_episode_translation_prefetch(self.episode_id)
+        stop = threading.Event()
+        wakeup = threading.Event()
+
+        def fail_completion(sentences, model=None):
+            stop.set()
+            raise backend.TranslationRunnerError("Translation could not be completed.")
+
+        with patch.object(backend, "translate_sentences_with_expressions", side_effect=fail_completion):
+            backend._translation_prefetch_loop(stop, wakeup)
+
+        with backend.db() as conn:
+            job = conn.execute(
+                "SELECT status,error,attempt_count,next_retry_at FROM translation_prefetch_jobs WHERE episode_id=? LIMIT 1",
+                (self.episode_id,),
+            ).fetchone()
+            control = conn.execute(
+                "SELECT consecutive_failures,retry_after,error FROM translation_prefetch_control WHERE id=1"
+            ).fetchone()
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["error"], "Translation could not be completed.")
+        self.assertEqual(job["attempt_count"], 1)
+        self.assertTrue(job["next_retry_at"])
+        self.assertEqual(control["consecutive_failures"], 0)
+        self.assertEqual(control["retry_after"], "")
+        self.assertEqual(control["error"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

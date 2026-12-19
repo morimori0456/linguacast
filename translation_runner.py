@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -271,50 +272,67 @@ def translate_sentences(
 
 MAX_EXPRESSION_PHRASE_CHARS = 80
 MAX_EXPRESSION_EXPLANATION_CHARS = 180
+logger = logging.getLogger(__name__)
 
 
 def _extract_batch_results(raw: bytes, sentences: list[str]) -> list[dict[str, Any]]:
-    """Validate translations and up to two exact source expressions per line."""
+    """Validate translations and keep up to two valid exact source expressions per line."""
     response = _extract_translation(raw, max_chars=MAX_OUTPUT_BYTES)
     try:
         payload = json.loads(response)
     except json.JSONDecodeError:
+        logger.warning("Translation batch JSON decode failed (response_chars=%d)", len(response))
         raise TranslationRunnerError("Translation could not be completed.") from None
     if not isinstance(payload, dict) or set(payload) != {"translations"}:
+        logger.warning("Translation batch payload shape invalid")
         raise TranslationRunnerError("Translation could not be completed.")
     items = payload["translations"]
     if not isinstance(items, list) or len(items) != len(sentences):
+        logger.warning("Translation batch item count mismatch (got=%s, expected=%d)", len(items) if isinstance(items, list) else type(items).__name__, len(sentences))
         raise TranslationRunnerError("Translation could not be completed.")
     output: list[dict[str, Any] | None] = [None] * len(sentences)
+    skipped_expressions = 0
     for item in items:
         if not isinstance(item, dict) or set(item) != {"index", "translation", "expressions"}:
+            logger.warning("Translation batch item shape invalid")
             raise TranslationRunnerError("Translation could not be completed.")
         index, translation, expressions = item["index"], item["translation"], item["expressions"]
         if (not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(sentences)
                 or output[index] is not None
                 or not isinstance(translation, str) or not translation.strip()
-                or len(translation) > MAX_TRANSLATION_CHARS
-                or not isinstance(expressions, list) or len(expressions) > 2):
+                or len(translation) > MAX_TRANSLATION_CHARS):
+            logger.warning("Translation batch item field invalid (index=%s)", index)
             raise TranslationRunnerError("Translation could not be completed.")
         clean_expressions: list[dict[str, str]] = []
         seen: set[str] = set()
         source = sentences[index]
-        for expression in expressions:
-            if not isinstance(expression, dict) or set(expression) != {"phrase", "explanation"}:
-                raise TranslationRunnerError("Translation could not be completed.")
-            phrase, explanation = expression["phrase"], expression["explanation"]
-            if (not isinstance(phrase, str) or not phrase.strip()
-                    or len(phrase.strip()) > MAX_EXPRESSION_PHRASE_CHARS
-                    or phrase.strip() not in source
-                    or not isinstance(explanation, str) or not explanation.strip()
-                    or len(explanation.strip()) > MAX_EXPRESSION_EXPLANATION_CHARS):
-                raise TranslationRunnerError("Translation could not be completed.")
-            key = phrase.strip().casefold()
-            if key in seen:
-                raise TranslationRunnerError("Translation could not be completed.")
-            seen.add(key)
-            clean_expressions.append({"phrase": phrase.strip(), "explanation": explanation.strip()})
+        if isinstance(expressions, list):
+            for expression in expressions:
+                if len(clean_expressions) >= 2:
+                    skipped_expressions += 1
+                    break
+                if not isinstance(expression, dict) or set(expression) != {"phrase", "explanation"}:
+                    skipped_expressions += 1
+                    continue
+                phrase, explanation = expression["phrase"], expression["explanation"]
+                if (not isinstance(phrase, str) or not phrase.strip()
+                        or len(phrase.strip()) > MAX_EXPRESSION_PHRASE_CHARS
+                        or phrase.strip() not in source
+                        or not isinstance(explanation, str) or not explanation.strip()
+                        or len(explanation.strip()) > MAX_EXPRESSION_EXPLANATION_CHARS):
+                    skipped_expressions += 1
+                    continue
+                key = phrase.strip().casefold()
+                if key in seen:
+                    skipped_expressions += 1
+                    continue
+                seen.add(key)
+                clean_expressions.append({"phrase": phrase.strip(), "explanation": explanation.strip()})
+        else:
+            skipped_expressions += 1
         output[index] = {"translation": translation.strip(), "expressions": clean_expressions}
+    if skipped_expressions:
+        logger.info("Skipped %d invalid expression notes in translation batch", skipped_expressions)
     if any(result is None for result in output):
         raise TranslationRunnerError("Translation could not be completed.")
     return [result for result in output if result is not None]
@@ -461,6 +479,12 @@ def _run_agy_prompt(prompt: str, selected_model: str, agy: str) -> bytes:
                 _terminate_process_group(proc)
                 raise TranslationRunnerError("Translation timed out. Please try again.")
             if proc.returncode != 0:
+                logger.warning(
+                    "agy translation failed (returncode=%s, stdout_bytes=%d, stderr_bytes=%d)",
+                    proc.returncode,
+                    len(collected["stdout"]),
+                    len(collected["stderr"]),
+                )
                 raise TranslationRunnerError("Translation is unavailable.")
             return bytes(collected["stdout"])
     except TranslationRunnerError:
